@@ -1,152 +1,144 @@
-export type TradeDirection = 'stake' | 'unstake'
-
-export interface DtaoPoolState {
-  readonly taoIn: number
-  readonly alphaIn: number
-  readonly emissionSharePct: number
-  readonly networkDailyTaoEmission?: number
+export interface StakeSwapSimulation {
+  direction: 'stake' | 'unstake';
+  taoReserveBefore: number;
+  alphaInBefore: number;
+  taoReserveAfter: number;
+  alphaInAfter: number;
+  kBefore: number;
+  kAfter: number;
+  inputAmount: number;
+  outputAmount: number;
+  spotPriceBeforeTao: number;
+  spotPriceAfterTao: number;
+  effectivePriceTao: number;
+  priceImpactPct: number;
+  roundTripSlippagePct: number;
 }
 
-export interface DtaoSwapQuote {
-  readonly direction: TradeDirection
-  readonly inputAmount: number
-  readonly outputAmount: number
-  readonly spotPriceTao: number
-  readonly effectivePriceTao: number
-  readonly postTradeSpotPriceTao: number
-  readonly priceImpactPct: number
-  readonly roundTripLossPct: number
-  readonly newTaoIn: number
-  readonly newAlphaIn: number
-  readonly dailyAlphaEmissionShare: number
-  readonly breakEvenDays: number | null
+export interface SlippageCurvePoint {
+  label: string;
+  taoAmount: number;
+  alphaReceived: number;
+  priceImpactPct: number;
+  roundTripSlippagePct: number;
+  breakEvenDays: number;
 }
 
-export interface DtaoCurvePoint {
-  readonly tradeAmount: number
-  readonly outputAmount: number
-  readonly priceImpactPct: number
-  readonly postPriceTao: number
-}
+export function simulateStakeTaoToAlpha(
+  taoReserve: number,
+  alphaIn: number,
+  taoAmount: number
+): StakeSwapSimulation {
+  const safeTao = Math.max(1e-9, taoReserve);
+  const safeAlpha = Math.max(1e-9, alphaIn);
+  const safeIn = Math.max(0, taoAmount);
 
-export const BLOCKS_PER_DAY = 7200
-export const BASE_TAO_PER_BLOCK = 1 // 1 TAO/block post-halving schedule reference adjustable by emission share
+  const kBefore = safeTao * safeAlpha;
+  const spotPriceBeforeTao = safeTao / safeAlpha;
 
-/**
- * Constant-product AMM swap quote for Bittensor Dynamic TAO (dTAO) subnet pools:
- * k = taoIn * alphaIn.
- * Stake (TAO -> Alpha): newTaoIn = taoIn + amountTao; alphaOut = alphaIn - k / newTaoIn.
- * Unstake (Alpha -> TAO): newAlphaIn = alphaIn + amountAlpha; taoOut = taoIn - k / newAlphaIn.
- */
-export function quoteDtaoSwap(
-  pool: DtaoPoolState,
-  direction: TradeDirection,
-  rawInputAmount: number
-): DtaoSwapQuote {
-  const taoIn = Math.max(pool.taoIn, 0)
-  const alphaIn = Math.max(pool.alphaIn, 0)
-  const inputAmount = Number.isFinite(rawInputAmount) && rawInputAmount > 0 ? rawInputAmount : 0
+  const taoReserveAfter = safeTao + safeIn;
+  const alphaInAfter = kBefore / taoReserveAfter;
+  const alphaReceived = safeAlpha - alphaInAfter;
+  const kAfter = taoReserveAfter * alphaInAfter;
+  const spotPriceAfterTao = taoReserveAfter / alphaInAfter;
 
-  if (taoIn <= 0 || alphaIn <= 0) {
-    return {
-      direction,
-      inputAmount,
-      outputAmount: 0,
-      spotPriceTao: 0,
-      effectivePriceTao: 0,
-      postTradeSpotPriceTao: 0,
-      priceImpactPct: 0,
-      roundTripLossPct: 0,
-      newTaoIn: taoIn,
-      newAlphaIn: alphaIn,
-      dailyAlphaEmissionShare: 0,
-      breakEvenDays: null
-    }
-  }
-
-  const k = taoIn * alphaIn
-  const spotPriceTao = taoIn / alphaIn
-
-  let outputAmount = 0
-  let newTaoIn = taoIn
-  let newAlphaIn = alphaIn
-  let effectivePriceTao = spotPriceTao
-
-  if (inputAmount > 0) {
-    if (direction === 'stake') {
-      newTaoIn = taoIn + inputAmount
-      newAlphaIn = k / newTaoIn
-      outputAmount = alphaIn - newAlphaIn
-      effectivePriceTao = outputAmount > 0 ? inputAmount / outputAmount : spotPriceTao
-    } else {
-      newAlphaIn = alphaIn + inputAmount
-      newTaoIn = k / newAlphaIn
-      outputAmount = taoIn - newTaoIn
-      effectivePriceTao = outputAmount / inputAmount
-    }
-  }
-
-  const postTradeSpotPriceTao = newTaoIn / newAlphaIn
+  const effectivePriceTao = alphaReceived > 0 ? safeIn / alphaReceived : spotPriceBeforeTao;
   const priceImpactPct =
-    inputAmount <= 0
-      ? 0
-      : Math.abs((postTradeSpotPriceTao - spotPriceTao) / spotPriceTao) * 100
+    safeIn > 0 && spotPriceBeforeTao > 0
+      ? ((effectivePriceTao - spotPriceBeforeTao) / spotPriceBeforeTao) * 100
+      : 0;
 
-  // Estimate round-trip value retained if immediately reversed (k conservation ignores protocol fee)
-  const roundTripLossPct =
-    inputAmount <= 0
-      ? 0
-      : Math.abs((effectivePriceTao - spotPriceTao) / spotPriceTao) * 100
-
-  const dailyTaoToPool = (pool.networkDailyTaoEmission ?? 3600) * (pool.emissionSharePct / 100)
-  const dailyAlphaToPool = spotPriceTao > 0 ? dailyTaoToPool / spotPriceTao : 0
-  const stakerPoolFraction =
-    direction === 'stake' && outputAmount > 0
-      ? outputAmount / (alphaIn + outputAmount)
-      : 0
-  const dailyAlphaEmissionShare = dailyAlphaToPool * stakerPoolFraction
-  const dailyTaoEquivalent = dailyAlphaEmissionShare * postTradeSpotPriceTao
-  const slippageCostTao =
-    direction === 'stake' ? inputAmount * (roundTripLossPct / 100) : outputAmount * (roundTripLossPct / 100)
-
-  const breakEvenDays =
-    direction === 'stake' && dailyTaoEquivalent > 0 && slippageCostTao > 0
-      ? slippageCostTao / dailyTaoEquivalent
-      : null
+  // Pool spot price displacement after constant-product execution
+  const roundTripSlippagePct =
+    safeIn > 0 && spotPriceBeforeTao > 0
+      ? Math.abs(((spotPriceAfterTao - spotPriceBeforeTao) / spotPriceBeforeTao) * 100)
+      : 0;
 
   return {
-    direction,
-    inputAmount,
-    outputAmount,
-    spotPriceTao,
+    direction: 'stake',
+    taoReserveBefore: safeTao,
+    alphaInBefore: safeAlpha,
+    taoReserveAfter,
+    alphaInAfter,
+    kBefore,
+    kAfter,
+    inputAmount: safeIn,
+    outputAmount: alphaReceived,
+    spotPriceBeforeTao,
+    spotPriceAfterTao,
     effectivePriceTao,
-    postTradeSpotPriceTao,
     priceImpactPct,
-    roundTripLossPct,
-    newTaoIn,
-    newAlphaIn,
-    dailyAlphaEmissionShare,
-    breakEvenDays
-  }
+    roundTripSlippagePct,
+  };
 }
 
-export function generateDtaoSlippageCurve(
-  pool: DtaoPoolState,
-  direction: TradeDirection,
-  maxInputAmount: number,
-  steps = 40
-): readonly DtaoCurvePoint[] {
-  const safeMax = Math.max(maxInputAmount, 1)
-  const points: DtaoCurvePoint[] = []
-  for (let i = 0; i <= steps; i++) {
-    const tradeAmount = (safeMax * i) / steps
-    const quote = quoteDtaoSwap(pool, direction, tradeAmount)
-    points.push({
-      tradeAmount,
-      outputAmount: quote.outputAmount,
-      priceImpactPct: quote.priceImpactPct,
-      postPriceTao: quote.postTradeSpotPriceTao
-    })
-  }
-  return points
+export function simulateUnstakeAlphaToTao(
+  taoReserve: number,
+  alphaIn: number,
+  alphaAmount: number
+): StakeSwapSimulation {
+  const safeTao = Math.max(1e-9, taoReserve);
+  const safeAlpha = Math.max(1e-9, alphaIn);
+  const safeIn = Math.max(0, alphaAmount);
+
+  const kBefore = safeTao * safeAlpha;
+  const spotPriceBeforeTao = safeTao / safeAlpha;
+
+  const alphaInAfter = safeAlpha + safeIn;
+  const taoReserveAfter = kBefore / alphaInAfter;
+  const taoReceived = safeTao - taoReserveAfter;
+  const kAfter = taoReserveAfter * alphaInAfter;
+  const spotPriceAfterTao = taoReserveAfter / alphaInAfter;
+
+  const effectivePriceTao = safeIn > 0 ? taoReceived / safeIn : spotPriceBeforeTao;
+  const priceImpactPct =
+    safeIn > 0 && spotPriceBeforeTao > 0
+      ? ((spotPriceBeforeTao - effectivePriceTao) / spotPriceBeforeTao) * 100
+      : 0;
+
+  const idealTao = safeIn * spotPriceBeforeTao;
+  const roundTripSlippagePct = idealTao > 0 ? ((idealTao - taoReceived) / idealTao) * 100 : 0;
+
+  return {
+    direction: 'unstake',
+    taoReserveBefore: safeTao,
+    alphaInBefore: safeAlpha,
+    taoReserveAfter,
+    alphaInAfter,
+    kBefore,
+    kAfter,
+    inputAmount: safeIn,
+    outputAmount: taoReceived,
+    spotPriceBeforeTao,
+    spotPriceAfterTao,
+    effectivePriceTao,
+    priceImpactPct,
+    roundTripSlippagePct,
+  };
+}
+
+export function calculateBreakEvenDays(slippagePct: number, estimatedApyPct: number): number {
+  if (slippagePct <= 0 || estimatedApyPct <= 0) return 0;
+  const dailyRate = estimatedApyPct / 100 / 365;
+  const days = slippagePct / 100 / dailyRate;
+  return Number(days.toFixed(2));
+}
+
+export function buildSlippageCurve(
+  taoReserve: number,
+  alphaIn: number,
+  estimatedApyPct: number
+): SlippageCurvePoint[] {
+  const sizes = [5, 25, 50, 100, 250, 500, 1000, 2500];
+  return sizes.map((taoAmount) => {
+    const sim = simulateStakeTaoToAlpha(taoReserve, alphaIn, taoAmount);
+    return {
+      label: `${taoAmount}`,
+      taoAmount,
+      alphaReceived: Number(sim.outputAmount.toFixed(2)),
+      priceImpactPct: Number(sim.priceImpactPct.toFixed(4)),
+      roundTripSlippagePct: Number(sim.roundTripSlippagePct.toFixed(4)),
+      breakEvenDays: calculateBreakEvenDays(sim.priceImpactPct, estimatedApyPct),
+    };
+  });
 }
